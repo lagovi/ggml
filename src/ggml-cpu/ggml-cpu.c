@@ -229,7 +229,11 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .from_float               = quantize_row_q1_0,
         .vec_dot                  = ggml_vec_dot_q1_0_q8_0,
         .vec_dot_type             = GGML_TYPE_Q8_0,
+#if defined (__ARM_NEON) && !defined (__ARM_FEATURE_MATMUL_INT8)
+        .nrows                    = 2,
+#else
         .nrows                    = 1,
+#endif
     },
     [GGML_TYPE_Q2_0] = {
         .from_float               = quantize_row_q2_0,
@@ -312,7 +316,7 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .from_float               = quantize_row_q4_K,
         .vec_dot                  = ggml_vec_dot_q4_K_q8_K,
         .vec_dot_type             = GGML_TYPE_Q8_K,
-#if defined (__ARM_FEATURE_MATMUL_INT8)
+#if defined (__ARM_FEATURE_MATMUL_INT8) || defined (__ARM_NEON)
         .nrows                    = 2,
 #else
         .nrows                    = 1,
@@ -322,7 +326,11 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .from_float               = quantize_row_q5_K,
         .vec_dot                  = ggml_vec_dot_q5_K_q8_K,
         .vec_dot_type             = GGML_TYPE_Q8_K,
+#if defined (__ARM_NEON) && !defined (__ARM_FEATURE_MATMUL_INT8)
+        .nrows                    = 2,
+#else
         .nrows                    = 1,
+#endif
     },
     [GGML_TYPE_Q6_K] = {
         .from_float               = quantize_row_q6_K,
@@ -409,6 +417,16 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .vec_dot                  = ggml_vec_dot_tq2_0_q8_K,
         .vec_dot_type             = GGML_TYPE_Q8_K,
         .nrows                    = 1,
+    },
+[GGML_TYPE_PTQ1_0] = {
+        .from_float               = quantize_row_ptq1_0,
+        .vec_dot                  = ggml_vec_dot_ptq1_0_q8_0,
+        .vec_dot_type             = GGML_TYPE_Q8_0,
+#if defined (__ARM_NEON) || defined (__ARM_FEATURE_MATMUL_INT8)
+        .nrows                    = 2,
+#else
+        .nrows                    = 1,
+#endif
     },
     [GGML_TYPE_I32] = {
         .from_float               = (ggml_from_float_t) ggml_cpu_fp32_to_i32,
@@ -1305,6 +1323,88 @@ static void ggml_compute_forward_mul_mat_i8_f32(
     }
 }
 
+
+// ---- phone profiler (diagnostic; inactive unless GGML_PHONE_PROFILE=<dumpfile>) ----
+// Per-op wall time measured by thread 0 across the node barrier, plus a MAC split
+// of Q1_0 mul_mat by rows-per-vec_dot (nrc=1 vs nrc=2). Each dump prints the
+// delta since the previous dump. Triggers: SIGUSR1 (checked between nodes), atexit.
+static struct { _Atomic int64_t us, cnt, mac1, mac2; } phone_prof_cur[GGML_OP_COUNT][GGML_TYPE_COUNT];
+static struct { int64_t us, cnt, mac1, mac2; } phone_prof_prev[GGML_OP_COUNT][GGML_TYPE_COUNT];
+static int          phone_prof_on;
+static const char * phone_prof_path;
+static int64_t      phone_prof_last_us;
+static int          phone_prof_ndump;
+static volatile sig_atomic_t phone_prof_req;
+
+static void phone_prof_dump(void) {
+    if (!phone_prof_path) return;
+    FILE * f = fopen(phone_prof_path, "a");
+    if (!f) return;
+    const int64_t now = ggml_time_us();
+    int64_t tot = 0, m1 = 0, m2 = 0;
+    for (int o = 0; o < GGML_OP_COUNT; o++)
+        for (int t = 0; t < GGML_TYPE_COUNT; t++) {
+            const int64_t d = phone_prof_cur[o][t].us - phone_prof_prev[o][t].us;
+            tot += d; m1 += phone_prof_cur[o][t].mac1 - phone_prof_prev[o][t].mac1;
+            m2 += phone_prof_cur[o][t].mac2 - phone_prof_prev[o][t].mac2;
+        }
+    fprintf(f, "=== PHONE_PROFILE dump %d: interval %.1f ms, total %.1f ms ===\n",
+            phone_prof_ndump++, (double)(now - phone_prof_last_us) / 1000.0, (double)tot / 1000.0);
+    fprintf(f, "Q1_0 MAC nrc1=%.3f G nrc2=%.3f G coverage_nrc2=%.1f%%\n",
+            (double)m1 / 1e9, (double)m2 / 1e9, (m1 + m2) ? 100.0 * m2 / (m1 + m2) : 0.0);
+    fprintf(f, "%-26s %-10s %12s %7s %9s\n", "op", "type", "ms", "share%", "count");
+    for (int pass = 0; pass < 400; pass++) {
+        int bo = -1, bt = -1; int64_t bd = 0;
+        for (int o = 0; o < GGML_OP_COUNT; o++)
+            for (int t = 0; t < GGML_TYPE_COUNT; t++) {
+                const int64_t d = phone_prof_cur[o][t].us - phone_prof_prev[o][t].us;
+                if (d > bd) { bd = d; bo = o; bt = t; }
+            }
+        if (bo < 0 || (double)bd < 0.002 * (double)tot) break;
+        fprintf(f, "%-26s %-10s %12.1f %7.2f %9lld\n", ggml_op_name((enum ggml_op)bo),
+                bt ? (ggml_type_name((enum ggml_type)bt) ? ggml_type_name((enum ggml_type)bt) : "?") : "-",
+                (double)bd / 1000.0, tot ? 100.0 * bd / tot : 0.0,
+                (long long)(phone_prof_cur[bo][bt].cnt - phone_prof_prev[bo][bt].cnt));
+        phone_prof_prev[bo][bt].us = phone_prof_cur[bo][bt].us;   // consumed
+    }
+    memcpy(phone_prof_prev, phone_prof_cur, sizeof(phone_prof_prev));
+    phone_prof_last_us = now;
+    fflush(f); fclose(f);
+}
+
+static void phone_prof_sig(int sig) { (void)sig; phone_prof_req = 1; }
+
+static void phone_prof_init(void) {
+    static int done = 0;
+    if (done) return;
+    done = 1;
+    phone_prof_path = getenv("GGML_PHONE_PROFILE");
+    phone_prof_on = phone_prof_path && *phone_prof_path;
+    if (phone_prof_on) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = phone_prof_sig;
+        sigaction(SIGUSR1, &sa, NULL);
+        atexit(phone_prof_dump);
+        phone_prof_last_us = ggml_time_us();
+    }
+}
+
+static inline int64_t phone_prof_t0(struct ggml_compute_state * state) {
+    if (!phone_prof_on || state->ith != 0) return 0;
+    if (phone_prof_req) { phone_prof_req = 0; phone_prof_dump(); }
+    return ggml_time_us();
+}
+
+static inline void phone_prof_add(struct ggml_compute_state * state, const struct ggml_tensor * node, int64_t t0) {
+    if (!t0) return;
+    const int o = (int)node->op, t = node->src[0] ? (int)node->src[0]->type : 0;
+    if (o < 0 || o >= GGML_OP_COUNT || t < 0 || t >= GGML_TYPE_COUNT) return;
+    phone_prof_cur[o][t].us  += ggml_time_us() - t0;
+    phone_prof_cur[o][t].cnt += 1;
+}
+// ---- end phone profiler ----
+
 static void ggml_compute_forward_mul_mat_one_chunk(
     const struct ggml_compute_params * params,
     struct ggml_tensor * dst,
@@ -1329,6 +1429,15 @@ static void ggml_compute_forward_mul_mat_one_chunk(
 
     const bool src1_cont = ggml_is_contiguous(src1);
 
+    if (phone_prof_on && type == GGML_TYPE_Q1_0 && ir0_start < ir0_end && ir1_start < ir1_end) {
+        const int64_t m = (ir0_end - ir0_start) * (ir1_end - ir1_start) * ne00;
+        if (num_rows_per_vec_dot > 1) {
+            atomic_fetch_add_explicit(&phone_prof_cur[GGML_OP_MUL_MAT][GGML_TYPE_Q1_0].mac2, m, memory_order_relaxed);
+        } else {
+            atomic_fetch_add_explicit(&phone_prof_cur[GGML_OP_MUL_MAT][GGML_TYPE_Q1_0].mac1, m, memory_order_relaxed);
+        }
+    }
+
     ggml_vec_dot_t const vec_dot      = type_traits_cpu[type].vec_dot;
     enum ggml_type const vec_dot_type = type_traits_cpu[type].vec_dot_type;
 
@@ -1349,9 +1458,9 @@ static void ggml_compute_forward_mul_mat_one_chunk(
     assert(ne12 % ne02 == 0);
     assert(ne13 % ne03 == 0);
 
-    // block-tiling attempt
+    // block-tiling attempt: keep 16 src0 rows hot in L1D across up to 64 src1 columns
     const int64_t blck_0 = 16;
-    const int64_t blck_1 = 16;
+    const int64_t blck_1 = 64;
 
     const size_t src1_col_stride = src1_cont || src1->type != vec_dot_type ? row_size : nb11;
 
@@ -1359,8 +1468,8 @@ static void ggml_compute_forward_mul_mat_one_chunk(
     // 16 * 2, accounting for mmla kernels
     float tmp[32];
 
-    for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += blck_1) {
-        for (int64_t iir0 = ir0_start; iir0 < ir0_end; iir0 += blck_0) {
+    for (int64_t iir0 = ir0_start; iir0 < ir0_end; iir0 += blck_0) {
+        for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += blck_1) {
             for (int64_t ir1 = iir1; ir1 < iir1 + blck_1 && ir1 < ir1_end; ir1 += num_rows_per_vec_dot) {
                 const int64_t i13 = (ir1 / (ne12 * ne1));
                 const int64_t i12 = (ir1 - i13 * ne12 * ne1) / ne1;
@@ -1390,9 +1499,22 @@ static void ggml_compute_forward_mul_mat_one_chunk(
                 //    vec_dot(ne00, &dst_col[ir0], src0_row + ir0*nb01, src1_col);
                 //}
 
+#if defined(__ARM_NEON) && !defined(__ARM_FEATURE_MATMUL_INT8)
+                const int64_t ir0_block_end = MIN(iir0 + blck_0, ir0_end);
+                int64_t ir0 = iir0;
+                if (num_rows_per_vec_dot == 2 && type == GGML_TYPE_Q1_0) {
+                    for (; ir0 + 3 < ir0_block_end; ir0 += 4) {
+                        ggml_vec_dot_q1_0_q8_0_4x2(ne00, &tmp[ir0 - iir0], 16, src0_row + ir0 * nb01, nb01, src1_col, src1_col_stride);
+                    }
+                }
+                for (; ir0 < ir0_block_end; ir0 += num_rows_per_vec_dot) {
+                    vec_dot(ne00, &tmp[ir0 - iir0], (num_rows_per_vec_dot > 1 ? 16 : 0), src0_row + ir0 * nb01, (num_rows_per_vec_dot > 1 ? nb01 : 0), src1_col, (num_rows_per_vec_dot > 1 ? src1_col_stride : 0), num_rows_per_vec_dot);
+                }
+#else
                 for (int64_t ir0 = iir0; ir0 < iir0 + blck_0 && ir0 < ir0_end; ir0 += num_rows_per_vec_dot) {
                     vec_dot(ne00, &tmp[ir0 - iir0], (num_rows_per_vec_dot > 1 ? 16 : 0), src0_row + ir0 * nb01, (num_rows_per_vec_dot > 1 ? nb01 : 0), src1_col, (num_rows_per_vec_dot > 1 ? src1_col_stride : 0), num_rows_per_vec_dot);
                 }
+#endif
 
                 for (int cn = 0; cn < num_rows_per_vec_dot; ++cn) {
                     memcpy(&dst_col[iir0 + cn * nb1 / nb0], tmp + (cn * 16), (MIN(iir0 + blck_0, ir0_end) - iir0) * sizeof(float));
@@ -1495,40 +1617,43 @@ UseGgmlGemm1:;
         GGML_ASSERT(!widen || vec_dot_type == GGML_TYPE_F32);
         GGML_ASSERT(!widen || src1->type == GGML_TYPE_F16 || src1->type == GGML_TYPE_BF16);
 
-    #if 0
-        for (int64_t i13 = 0; i13 < ne13; ++i13) {
-            for (int64_t i12 = 0; i12 < ne12; ++i12) {
-                for (int64_t i11 = ith; i11 < ne11; i11 += nth) {
-                    from_float((float *)((char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11),
-                               (void *)               (wdata + i13*nbw3 + i12*nbw2 + i11*nbw1),
-                                ne10);
+        if (!widen && nb10 == sizeof(float) && ne11 >= nth * 2) {
+            const int64_t rpt   = (ne11 + nth - 1) / nth;
+            const int64_t i11_0 = MIN((int64_t) ith * rpt, ne11);
+            const int64_t i11_1 = MIN(i11_0 + rpt, ne11);
+            for (int64_t i13 = 0; i13 < ne13; ++i13) {
+                for (int64_t i12 = 0; i12 < ne12; ++i12) {
+                    for (int64_t i11 = i11_0; i11 < i11_1; ++i11) {
+                        from_float((const float *)((const char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11),
+                                   (void *)                                    (wdata + i13*nbw3 + i12*nbw2 + i11*nbw1),
+                                   ne10);
+                    }
                 }
             }
-        }
-    #else
-        const int64_t bs = ggml_blck_size(vec_dot_type);
+        } else {
+            const int64_t bs = ggml_blck_size(vec_dot_type);
 
-        for (int64_t i13 = 0; i13 < ne13; ++i13) {
-            for (int64_t i12 = 0; i12 < ne12; ++i12) {
-                for (int64_t i11 = 0; i11 < ne11; ++i11) {
-                    int64_t ne10_block_start = (ith * ne10/bs) / nth;
-                    int64_t ne10_block_end   = ((ith + 1) * ne10/bs) / nth;
-                    const void * src1_row  = (const char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11 + ne10_block_start*bs*nb10;
-                    void       * wdata_row =                    wdata  + i13*nbw3 + i12*nbw2 + i11*nbw1 + ne10_block_start*nbw0;
+            for (int64_t i13 = 0; i13 < ne13; ++i13) {
+                for (int64_t i12 = 0; i12 < ne12; ++i12) {
+                    for (int64_t i11 = 0; i11 < ne11; ++i11) {
+                        int64_t ne10_block_start = (ith * ne10/bs) / nth;
+                        int64_t ne10_block_end   = ((ith + 1) * ne10/bs) / nth;
+                        const void * src1_row  = (const char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11 + ne10_block_start*bs*nb10;
+                        void       * wdata_row =                    wdata  + i13*nbw3 + i12*nbw2 + i11*nbw1 + ne10_block_start*nbw0;
 
-                    const int64_t ne10_block_size = (ne10_block_end - ne10_block_start) * bs;
+                        const int64_t ne10_block_size = (ne10_block_end - ne10_block_start) * bs;
 
-                    if (src1->type == GGML_TYPE_F16) {
-                        ggml_cpu_fp16_to_fp32((const ggml_fp16_t *) src1_row, (float *) wdata_row, ne10_block_size);
-                    } else if (src1->type == GGML_TYPE_BF16) {
-                        ggml_cpu_bf16_to_fp32((const ggml_bf16_t *) src1_row, (float *) wdata_row, ne10_block_size);
-                    } else {
-                        from_float((const float *) src1_row, wdata_row, ne10_block_size);
+                        if (src1->type == GGML_TYPE_F16) {
+                            ggml_cpu_fp16_to_fp32((const ggml_fp16_t *) src1_row, (float *) wdata_row, ne10_block_size);
+                        } else if (src1->type == GGML_TYPE_BF16) {
+                            ggml_cpu_bf16_to_fp32((const ggml_bf16_t *) src1_row, (float *) wdata_row, ne10_block_size);
+                        } else {
+                            from_float((const float *) src1_row, wdata_row, ne10_block_size);
+                        }
                     }
                 }
             }
         }
-    #endif
     }
 
     if (ith == 0) {
@@ -1568,19 +1693,19 @@ UseGgmlGemm2:;
     // This is the size of the rest of the dimensions of the result
     const int64_t nr1 = ne1 * ne2 * ne3;
 
-    // Now select a reasonable chunk size.
-    int chunk_size = 16;
+    // L2-fit chunking across two 512 KB clusters while maximizing src0 row reuse
+    int64_t chunk_0 = 16;
+    int64_t chunk_1 = 16;
 
-    // We need to step up the size if it's small
     if (nr0 == 1 || nr1 == 1) {
-        chunk_size = 64;
+        chunk_0 = 64;
+        chunk_1 = 64;
+    } else {
+        chunk_1 = (ggml_row_size(vec_dot_type, ne10) <= 4096) ? 64 : 32;
     }
 
-    // distribute the work across the inner or outer loop based on which one is larger
-    // The number of chunks in the 0/1 dim.
-    // CEIL(nr0/chunk_size)
-    int64_t nchunk0 = (nr0 + chunk_size - 1) / chunk_size;
-    int64_t nchunk1 = (nr1 + chunk_size - 1) / chunk_size;
+    int64_t nchunk0 = (nr0 + chunk_0 - 1) / chunk_0;
+    int64_t nchunk1 = (nr1 + chunk_1 - 1) / chunk_1;
 
     // If the chunking is poor for the number of threads on this setup, scrap the whole plan.  Re-chunk it by thread.
     //   Also, chunking by thread was measured to have perform better on NUMA systems.  See https://github.com/ggml-org/llama.cpp/pull/6915
@@ -1608,7 +1733,7 @@ UseGgmlGemm2:;
         const int64_t ir1_start = dr1 * ith1;
         const int64_t ir1_end = MIN(ir1_start + dr1, nr1);
 
-        // dot kernels can handle 1 row and col at a time, but mmla kernels can process 2 rows and cols
+        // dot kernels can handle 1 row and col at a time, but mmla / 2x2 kernels can process 2 rows and cols
         int64_t num_rows_per_vec_dot = vec_dot_num_rows;
 
         // these checks are needed to avoid crossing dim1 boundaries
@@ -3248,6 +3373,75 @@ static int ggml_cpu_try_fuse_ops(
 
     struct ggml_tensor * node = cgraph->nodes[node_n];
 
+    if (node->op == GGML_OP_RMS_NORM && node_n + 2 < cgraph->n_nodes) {
+        const enum ggml_op ops3[3] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE_APPLY };
+        const int out_idx = node_n + 2;
+        if (ggml_can_fuse_subgraph(cgraph, node_n, 3, ops3, &out_idx, 1)) {
+            struct ggml_tensor * mul_node  = cgraph->nodes[node_n + 1];
+            struct ggml_tensor * rope_node = cgraph->nodes[node_n + 2];
+            const struct ggml_tensor * x = node->src[0];
+            const struct ggml_tensor * w = (mul_node->src[0] == node) ? mul_node->src[1] : ((mul_node->src[1] == node) ? mul_node->src[0] : NULL);
+            const struct ggml_tensor * pe = rope_node->src[1];
+            float eps = 0.0f;
+            memcpy(&eps, node->op_params, sizeof(float));
+            if (w != NULL && rope_node->src[0] == mul_node &&
+                x->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float) && (x->ne[0] % 2) == 0 && eps >= 0.0f &&
+                w->type == GGML_TYPE_F32 && ggml_is_contiguous(w) &&
+                w->ne[0] == x->ne[0] && w->ne[1] == 1 && w->ne[2] == 1 && w->ne[3] == 1 &&
+                rope_node->type == GGML_TYPE_F32 && ggml_is_contiguous(rope_node) &&
+                ggml_get_op_params_i32(rope_node, 0) != 0 &&
+                pe != NULL && pe->type == GGML_TYPE_F32 && ggml_is_contiguous(pe) &&
+                pe->ne[0] == 2 && pe->ne[1] == 2 && pe->ne[2] * 2 == x->ne[0] && pe->ne[3] == x->ne[2]) {
+                ggml_compute_forward_rms_norm_mul_rope_fused(params, node, mul_node, rope_node);
+                return 2;
+            }
+        }
+    }
+
+    if (node->op == GGML_OP_MUL && node_n + 1 < cgraph->n_nodes) {
+        if (node_n + 2 < cgraph->n_nodes) {
+            const enum ggml_op ops3[3] = { GGML_OP_MUL, GGML_OP_ADD, GGML_OP_ADD };
+            const int out_idx = node_n + 2;
+            if (ggml_can_fuse_subgraph(cgraph, node_n, 3, ops3, &out_idx, 1)) {
+                struct ggml_tensor * add1 = cgraph->nodes[node_n + 1];
+                struct ggml_tensor * add2 = cgraph->nodes[node_n + 2];
+                const struct ggml_tensor * m0 = node->src[0];
+                const struct ggml_tensor * m1 = node->src[1];
+                const struct ggml_tensor * c  = (add1->src[0] == node) ? add1->src[1] : ((add1->src[1] == node) ? add1->src[0] : NULL);
+                const struct ggml_tensor * d  = (add2->src[0] == add1) ? add2->src[1] : ((add2->src[1] == add1) ? add2->src[0] : NULL);
+                if (c != NULL && d != NULL && c != node && d != add1 && d != node &&
+                    m0->type == GGML_TYPE_F32 && m1->type == GGML_TYPE_F32 &&
+                    c->type == GGML_TYPE_F32 && d->type == GGML_TYPE_F32 && add2->type == GGML_TYPE_F32 &&
+                    m0->nb[0] == sizeof(float) && m1->nb[0] == sizeof(float) &&
+                    c->nb[0] == sizeof(float) && d->nb[0] == sizeof(float) && add2->nb[0] == sizeof(float) &&
+                    m0->ne[0] == add2->ne[0] && m1->ne[0] == add2->ne[0] &&
+                    c->ne[0] == add2->ne[0] && d->ne[0] == add2->ne[0]) {
+                    ggml_compute_forward_mul_add_fused(params, m0, m1, c, d, add2);
+                    return 2;
+                }
+            }
+        }
+        {
+            const enum ggml_op ops2[2] = { GGML_OP_MUL, GGML_OP_ADD };
+            const int out_idx = node_n + 1;
+            if (ggml_can_fuse_subgraph(cgraph, node_n, 2, ops2, &out_idx, 1)) {
+                struct ggml_tensor * add1 = cgraph->nodes[node_n + 1];
+                const struct ggml_tensor * m0 = node->src[0];
+                const struct ggml_tensor * m1 = node->src[1];
+                const struct ggml_tensor * c  = (add1->src[0] == node) ? add1->src[1] : ((add1->src[1] == node) ? add1->src[0] : NULL);
+                if (c != NULL && c != node &&
+                    m0->type == GGML_TYPE_F32 && m1->type == GGML_TYPE_F32 &&
+                    c->type == GGML_TYPE_F32 && add1->type == GGML_TYPE_F32 &&
+                    m0->nb[0] == sizeof(float) && m1->nb[0] == sizeof(float) &&
+                    c->nb[0] == sizeof(float) && add1->nb[0] == sizeof(float) &&
+                    m0->ne[0] == add1->ne[0] && m1->ne[0] == add1->ne[0] && c->ne[0] == add1->ne[0]) {
+                    ggml_compute_forward_mul_add_fused(params, m0, m1, c, NULL, add1);
+                    return 1;
+                }
+            }
+        }
+    }
+
     if (node->op == GGML_OP_RMS_NORM) {
         // RMS_NORM + MUL fusion
         const enum ggml_op fuse_ops[] = { GGML_OP_RMS_NORM, GGML_OP_MUL };
@@ -3312,6 +3506,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 
         // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
         // Try fused ops, fall back to normal compute
+        const int64_t t_prof = phone_prof_t0(state);
         const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
         if (n_fused > 0) {
             node_n += n_fused;
@@ -3328,6 +3523,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         if (node_n + 1 < cgraph->n_nodes) {
             ggml_barrier(state->threadpool);
         }
+        phone_prof_add(state, node, t_prof);
     }
 
 #ifdef GGML_USE_OPENMP
@@ -3561,6 +3757,7 @@ struct ggml_threadpool * ggml_threadpool_new(struct ggml_threadpool_params * tpp
 }
 
 enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cplan * cplan) {
+    phone_prof_init();
     ggml_cpu_init();
 
     GGML_ASSERT(cplan);
@@ -3682,6 +3879,12 @@ void ggml_cpu_fp32_to_fp16(const float * x, ggml_fp16_t * y, int64_t n) {
         const uint32x4_t v_yh = __lzs_f32cx4_to_f16(vec_xl(0, x + i + 4));
         vec_xst(vec_pack(v_yl, v_yh), 0, (uint16_t *)(y + i));
     }
+#elif defined(__ARM_NEON) && defined(__ARM_FP16_FORMAT_IEEE) && defined(__aarch64__)
+    for (; i + 7 < n; i += 8) {
+        const float16x4_t lo = vcvt_f16_f32(vld1q_f32(x + i));
+        const float16x4_t hi = vcvt_f16_f32(vld1q_f32(x + i + 4));
+        vst1q_u16((uint16_t *)(y + i), vreinterpretq_u16_f16(vcombine_f16(lo, hi)));
+    }
 #endif
     for (; i < n; ++i) {
         y[i] = GGML_CPU_FP32_TO_FP16(x[i]);
@@ -3735,6 +3938,12 @@ void ggml_cpu_fp16_to_fp32(const ggml_fp16_t * x, float * y, int64_t n) {
         __riscv_vse32_v_f32m4(y + i, ay0, vl);
     }
 
+#elif defined(__ARM_NEON) && defined(__ARM_FP16_FORMAT_IEEE) && defined(__aarch64__)
+    for (; i + 7 < n; i += 8) {
+        const float16x8_t v = vreinterpretq_f16_u16(vld1q_u16((const uint16_t *)(x + i)));
+        vst1q_f32(y + i + 0, vcvt_f32_f16(vget_low_f16(v)));
+        vst1q_f32(y + i + 4, vcvt_f32_f16(vget_high_f16(v)));
+    }
 #endif
 
     for (; i < n; ++i) {

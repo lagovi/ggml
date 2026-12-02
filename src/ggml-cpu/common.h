@@ -7,7 +7,7 @@
 #include "simd-mappings.h"
 
 #define GGML_FA_TILE_Q  64
-#define GGML_FA_TILE_KV 64
+#define GGML_FA_TILE_KV 32
 
 #ifdef __cplusplus
 

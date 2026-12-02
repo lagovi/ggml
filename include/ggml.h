@@ -430,9 +430,10 @@ extern "C" {
         GGML_TYPE_NVFP4   = 40, // NVFP4 (4 blocks, E4M3 scale)
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
+GGML_TYPE_PTQ1_0 = 143, // Prism-private ternary, group 128
         GGML_TYPE_F8_E4M3 = 43,
         GGML_TYPE_F8_E5M2 = 44,
-        GGML_TYPE_COUNT   = 45,
+        GGML_TYPE_COUNT   = 144,
     };
 
     // [TAG_GGML_PREC]
@@ -3081,6 +3082,14 @@ extern "C" {
     GGML_API struct ggml_threadpool_params ggml_threadpool_params_default(int n_threads);
     GGML_API void                          ggml_threadpool_params_init   (struct ggml_threadpool_params * p, int n_threads);
     GGML_API bool                          ggml_threadpool_params_match  (const struct ggml_threadpool_params * p0, const struct ggml_threadpool_params * p1);
+
+    GGML_API void ggml_sd_vae_gn_set_mode(int mode, float var_blend);
+    GGML_API void ggml_sd_vae_gn_reset_seq(void);
+    GGML_API int  ggml_sd_vae_gn_get_mode(void);
+    GGML_API float ggml_sd_vae_gn_get_var_blend(void);
+    GGML_API int  ggml_sd_vae_gn_next_seq(int ith);
+    GGML_API void ggml_sd_vae_gn_store(int seq, int grp, float mean, float var);
+    GGML_API void ggml_sd_vae_gn_load(int seq, int grp, float * mean, float * var);
 
 #ifdef  __cplusplus
 }

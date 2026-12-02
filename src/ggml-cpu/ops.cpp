@@ -12,6 +12,10 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <cstring>
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 struct ggml_fp8_e4m3_cpu {
     uint8_t value;
@@ -2093,26 +2097,55 @@ static void ggml_compute_forward_concat_f32(
 
     GGML_ASSERT(dim >= 0 && dim < 4);
 
+    const int64_t n_rows = ne1 * ne2 * ne3;
+    const int64_t r0 = (n_rows * ith) / nth;
+    const int64_t r1 = (n_rows * (ith + 1)) / nth;
+    if (r0 >= r1) {
+        return;
+    }
+    const bool contig0 = (nb00 == sizeof(float) && nb10 == sizeof(float) && nb0 == sizeof(float));
+
+    int64_t i3 = r0 / (ne1 * ne2);
+    int64_t rem = r0 - i3 * ne1 * ne2;
+    int64_t i2 = rem / ne1;
+    int64_t i1 = rem - i2 * ne1;
     int64_t o[4] = {0, 0, 0, 0};
     o[dim] = src0->ne[dim];
 
-    const float * x;
-
-    // TODO: smarter multi-theading
-    for (int i3 = 0; i3 < ne3; i3++) {
-        for (int i2 = ith; i2 < ne2; i2 += nth) {
-            for (int i1 = 0; i1 < ne1; i1++) {
-                for (int i0 = 0; i0 < ne0; i0++) {
-                    if (i0 < ne00 && i1 < ne01 && i2 < ne02 && i3 < ne03) {
-                        x = (const float *) ((const char *)src0->data + (i0       )*nb00 + (i1       )*nb01 + (i2       )*nb02 + (i3       )*nb03);
-                    } else {
-                        x = (const float *) ((const char *)src1->data + (i0 - o[0])*nb10 + (i1 - o[1])*nb11 + (i2 - o[2])*nb12 + (i3 - o[3])*nb13);
-                    }
-
-                    float * y = (float *)((char *)dst->data + i0*nb0 + i1*nb1 + i2*nb2 + i3*nb3);
-
-                    *y = *x;
+    for (int64_t r = r0; r < r1; ++r) {
+        char * dst_row = (char *)dst->data + i1*nb1 + i2*nb2 + i3*nb3;
+        if (contig0) {
+            if (dim == 0) {
+                const char * s0_row = (const char *)src0->data + i1*nb01 + i2*nb02 + i3*nb03;
+                const char * s1_row = (const char *)src1->data + i1*nb11 + i2*nb12 + i3*nb13;
+                memcpy(dst_row, s0_row, (size_t)ne00 * sizeof(float));
+                memcpy(dst_row + (size_t)ne00 * sizeof(float), s1_row, (size_t)(ne0 - ne00) * sizeof(float));
+            } else {
+                const char * src_row;
+                if (i1 < ne01 && i2 < ne02 && i3 < ne03) {
+                    src_row = (const char *)src0->data + i1*nb01 + i2*nb02 + i3*nb03;
+                } else {
+                    src_row = (const char *)src1->data + (i1 - o[1])*nb11 + (i2 - o[2])*nb12 + (i3 - o[3])*nb13;
                 }
+                memcpy(dst_row, src_row, (size_t)ne0 * sizeof(float));
+            }
+        } else {
+            for (int i0 = 0; i0 < ne0; i0++) {
+                const float * x;
+                if (i0 < ne00 && i1 < ne01 && i2 < ne02 && i3 < ne03) {
+                    x = (const float *) ((const char *)src0->data + (i0       )*nb00 + (i1       )*nb01 + (i2       )*nb02 + (i3       )*nb03);
+                } else {
+                    x = (const float *) ((const char *)src1->data + (i0 - o[0])*nb10 + (i1 - o[1])*nb11 + (i2 - o[2])*nb12 + (i3 - o[3])*nb13);
+                }
+                float * y = (float *)(dst_row + i0*nb0);
+                *y = *x;
+            }
+        }
+        if (++i1 == ne1) {
+            i1 = 0;
+            if (++i2 == ne2) {
+                i2 = 0;
+                ++i3;
             }
         }
     }
@@ -4250,7 +4283,6 @@ static void ggml_compute_forward_rms_norm_f32(
                 const float * x = (float *) ((char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03);
 
                 ggml_float sum = 0.0;
-                // worth switching to explicit SIMD?
                 for (int64_t i00 = 0; i00 < ne00; i00++) {
                     sum += (ggml_float)(x[i00] * x[i00]);
                 }
@@ -4264,17 +4296,43 @@ static void ggml_compute_forward_rms_norm_f32(
                 float * y = (float *) ((char *) dst->data + i01*nb1 + i02*nb2 + i03*nb3);
 
                 if constexpr (FUSE_OP == GGML_RMS_NORM_FUSE_OP_MUL) {
-                    const int64_t i11 = i01 % ne11;
-                    const int64_t i12 = i02 % ne12;
-                    const int64_t i13 = i03 % ne13;
+                    const int64_t i11 = i01 < ne11 ? i01 : (ne11 == 1 ? 0 : i01 % ne11);
+                    const int64_t i12 = i02 < ne12 ? i02 : (ne12 == 1 ? 0 : i02 % ne12);
+                    const int64_t i13 = i03 < ne13 ? i03 : (ne13 == 1 ? 0 : i03 % ne13);
                     const float * w = (float *) ((char *) src1->data + i11*nb11 + i12*nb12 + i13*nb13);
 
-                    for (int64_t i00 = 0; i00 < ne00; i00++) {
+                    int64_t i00 = 0;
+#if defined(__ARM_NEON)
+                    float32x4_t vsc = vdupq_n_f32(scale);
+                    for (; i00 + 7 < ne00; i00 += 8) {
+                        float32x4_t v0 = vmulq_f32(vmulq_f32(vld1q_f32(x + i00),     vsc), vld1q_f32(w + i00));
+                        float32x4_t v1 = vmulq_f32(vmulq_f32(vld1q_f32(x + i00 + 4), vsc), vld1q_f32(w + i00 + 4));
+                        vst1q_f32(y + i00,     v0);
+                        vst1q_f32(y + i00 + 4, v1);
+                    }
+                    for (; i00 + 3 < ne00; i00 += 4) {
+                        vst1q_f32(y + i00, vmulq_f32(vmulq_f32(vld1q_f32(x + i00), vsc), vld1q_f32(w + i00)));
+                    }
+#endif
+                    for (; i00 < ne00; i00++) {
                         y[i00] = x[i00] * scale * w[i00];
                     }
                 } else {
+                    int64_t i00 = 0;
+#if defined(__ARM_NEON)
+                    float32x4_t vsc = vdupq_n_f32(scale);
+                    for (; i00 + 7 < ne00; i00 += 8) {
+                        vst1q_f32(y + i00,     vmulq_f32(vld1q_f32(x + i00),     vsc));
+                        vst1q_f32(y + i00 + 4, vmulq_f32(vld1q_f32(x + i00 + 4), vsc));
+                    }
+                    for (; i00 < ne00; i00++) {
+                        y[i00] = x[i00] * scale;
+                    }
+#else
+                    GGML_UNUSED(i00);
                     memcpy(y, x, ne00 * sizeof(float));
                     ggml_vec_scale_f32(ne00, y, scale);
+#endif
                 }
             }
         }
@@ -4523,6 +4581,10 @@ static void ggml_compute_forward_group_norm_f32(
     int n_channels = src0->ne[2];
     int n_groups = dst->op_params[0];
     int n_channels_per_group = (n_channels + n_groups - 1) / n_groups;
+    const int gn_mode = ggml_sd_vae_gn_get_mode();
+    const int gn_seq  = (gn_mode != 0 && ne03 == 1) ? ggml_sd_vae_gn_next_seq(ith) : -1;
+    const float gn_vb = ggml_sd_vae_gn_get_var_blend();
+
     for (int i = ith; i < n_groups; i += nth) {
         int start = i * n_channels_per_group;
         int end = start + n_channels_per_group;
@@ -4532,13 +4594,57 @@ static void ggml_compute_forward_group_norm_f32(
         int step = end - start;
 
         for (int64_t i03 = 0; i03 < ne03; i03++) {
+            float use_mean = 0.0f;
+            float use_scale = 1.0f;
+            if (gn_mode == 2 && gn_seq >= 0 && gn_seq < 128 && n_groups <= 64 && gn_vb >= 0.999f) {
+                float g_mean = 0.0f, g_var = 0.0f;
+                ggml_sd_vae_gn_load(gn_seq, i, &g_mean, &g_var);
+                use_mean = g_mean;
+                use_scale = 1.0f / sqrtf(g_var + eps);
+                for (int64_t i02 = start; i02 < end; i02++) {
+                    for (int64_t i01 = 0; i01 < ne01; i01++) {
+                        const float * x = (float *)((char *) src0->data + i01 * nb01 + i02 * nb02 + i03 * nb03);
+                        float * y = (float *)((char *) dst->data + i01 * nb1 + i02 * nb2 + i03 * nb3);
+                        int64_t i00 = 0;
+#if defined(__ARM_NEON)
+                        float32x4_t vm = vdupq_n_f32(use_mean);
+                        float32x4_t vs = vdupq_n_f32(use_scale);
+                        for (; i00 + 7 < ne00; i00 += 8) {
+                            vst1q_f32(y + i00,     vmulq_f32(vsubq_f32(vld1q_f32(x + i00),     vm), vs));
+                            vst1q_f32(y + i00 + 4, vmulq_f32(vsubq_f32(vld1q_f32(x + i00 + 4), vm), vs));
+                        }
+#endif
+                        for (; i00 < ne00; i00++) {
+                            y[i00] = (x[i00] - use_mean) * use_scale;
+                        }
+                    }
+                }
+                continue;
+            }
+
             ggml_float sum = 0.0;
             for (int64_t i02 = start; i02 < end; i02++) {
                 for (int64_t i01 = 0; i01 < ne01; i01++) {
                     const float * x = (float *)((char *) src0->data + i01 * nb01 + i02 * nb02 + i03 * nb03);
 
                     ggml_float sumr = 0.0;
-                    for (int64_t i00 = 0; i00 < ne00; i00++) {
+                    int64_t i00 = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+                    {
+                        float64x2_t d0 = vdupq_n_f64(0.0);
+                        float64x2_t d1 = vdupq_n_f64(0.0);
+                        for (; i00 + 7 < ne00; i00 += 8) {
+                            float32x4_t x0 = vld1q_f32(x + i00);
+                            float32x4_t x1 = vld1q_f32(x + i00 + 4);
+                            d0 = vaddq_f64(d0, vcvt_f64_f32(vget_low_f32(x0)));
+                            d1 = vaddq_f64(d1, vcvt_high_f64_f32(x0));
+                            d0 = vaddq_f64(d0, vcvt_f64_f32(vget_low_f32(x1)));
+                            d1 = vaddq_f64(d1, vcvt_high_f64_f32(x1));
+                        }
+                        sumr = vaddvq_f64(vaddq_f64(d0, d1));
+                    }
+#endif
+                    for (; i00 < ne00; i00++) {
                         sumr += (ggml_float)x[i00];
                     }
                     sum += sumr;
@@ -4554,7 +4660,30 @@ static void ggml_compute_forward_group_norm_f32(
                     float * y = (float *)((char *) dst->data + i01 * nb1 + i02 * nb2 + i03 * nb3);
 
                     ggml_float sumr = 0.0;
-                    for (int64_t i00 = 0; i00 < ne00; i00++) {
+                    int64_t i00 = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+                    {
+                        float32x4_t vm = vdupq_n_f32(mean);
+                        float64x2_t d0 = vdupq_n_f64(0.0);
+                        float64x2_t d1 = vdupq_n_f64(0.0);
+                        for (; i00 + 7 < ne00; i00 += 8) {
+                            float32x4_t v0 = vsubq_f32(vld1q_f32(x + i00),     vm);
+                            float32x4_t v1 = vsubq_f32(vld1q_f32(x + i00 + 4), vm);
+                            vst1q_f32(y + i00,     v0);
+                            vst1q_f32(y + i00 + 4, v1);
+                            float64x2_t q0 = vcvt_f64_f32(vget_low_f32(v0));
+                            float64x2_t q1 = vcvt_high_f64_f32(v0);
+                            float64x2_t q2 = vcvt_f64_f32(vget_low_f32(v1));
+                            float64x2_t q3 = vcvt_high_f64_f32(v1);
+                            d0 = vfmaq_f64(d0, q0, q0);
+                            d1 = vfmaq_f64(d1, q1, q1);
+                            d0 = vfmaq_f64(d0, q2, q2);
+                            d1 = vfmaq_f64(d1, q3, q3);
+                        }
+                        sumr = vaddvq_f64(vaddq_f64(d0, d1));
+                    }
+#endif
+                    for (; i00 < ne00; i00++) {
                         float v = x[i00] - mean;
                         y[i00] = v;
                         sumr += (ggml_float)(v * v);
@@ -4563,12 +4692,39 @@ static void ggml_compute_forward_group_norm_f32(
                 }
             }
             const float variance = sum2 / (ne00 * ne01 * step);
-            const float scale = 1.0f / sqrtf(variance + eps);
-
-            for (int64_t i02 = start; i02 < end; i02++) {
-                for (int64_t i01 = 0; i01 < ne01; i01++) {
-                    float * y = (float *)((char *) dst->data + i01 * nb1 + i02 * nb2 + i03 * nb3);
-                    ggml_vec_scale_f32(ne00, y, scale);
+            if (gn_mode == 1 && gn_seq >= 0 && gn_seq < 128 && n_groups <= 64) {
+                ggml_sd_vae_gn_store(gn_seq, i, mean, variance);
+            }
+            if (gn_mode == 2 && gn_seq >= 0 && gn_seq < 128 && n_groups <= 64) {
+                float g_mean = mean, g_var = variance;
+                ggml_sd_vae_gn_load(gn_seq, i, &g_mean, &g_var);
+                const float use_var = gn_vb * g_var + (1.0f - gn_vb) * variance;
+                const float scale = 1.0f / sqrtf(use_var + eps);
+                const float shift = mean - g_mean;
+                for (int64_t i02 = start; i02 < end; i02++) {
+                    for (int64_t i01 = 0; i01 < ne01; i01++) {
+                        float * y = (float *)((char *) dst->data + i01 * nb1 + i02 * nb2 + i03 * nb3);
+                        int64_t i00 = 0;
+#if defined(__ARM_NEON)
+                        float32x4_t vsh = vdupq_n_f32(shift);
+                        float32x4_t vsc = vdupq_n_f32(scale);
+                        for (; i00 + 7 < ne00; i00 += 8) {
+                            vst1q_f32(y + i00,     vmulq_f32(vaddq_f32(vld1q_f32(y + i00),     vsh), vsc));
+                            vst1q_f32(y + i00 + 4, vmulq_f32(vaddq_f32(vld1q_f32(y + i00 + 4), vsh), vsc));
+                        }
+#endif
+                        for (; i00 < ne00; i00++) {
+                            y[i00] = (y[i00] + shift) * scale;
+                        }
+                    }
+                }
+            } else {
+                const float scale = 1.0f / sqrtf(variance + eps);
+                for (int64_t i02 = start; i02 < end; i02++) {
+                    for (int64_t i01 = 0; i01 < ne01; i01++) {
+                        float * y = (float *)((char *) dst->data + i01 * nb1 + i02 * nb2 + i03 * nb3);
+                        ggml_vec_scale_f32(ne00, y, scale);
+                    }
                 }
             }
         }
@@ -6296,38 +6452,266 @@ void ggml_compute_forward_rope_apply(const ggml_compute_params * params, ggml_te
 
     const bool interleaved = ggml_get_op_params_i32(dst, 0) != 0;
     const int64_t half_dim = pe->ne[2];
-    const int64_t rows = x->ne[1]*x->ne[2]*x->ne[3];
+    const int64_t ne1 = x->ne[1];
+    const int64_t ne2 = x->ne[2];
+    const int64_t rows = ne1*ne2*x->ne[3];
     const int64_t rows_per_thread = (rows + params->nth - 1)/params->nth;
     const int64_t begin = rows_per_thread*params->ith;
     const int64_t end = std::min(begin + rows_per_thread, rows);
+    if (begin >= end) {
+        return;
+    }
+
+    const bool fast_interleaved = interleaved && x->nb[0] == sizeof(float) && ggml_is_contiguous(pe);
+    int64_t batch = begin / (ne2 * ne1);
+    int64_t rem   = begin - batch * (ne2 * ne1);
+    int64_t head  = rem / ne2;
+    int64_t token = rem - head * ne2;
+
     for (int64_t row = begin; row < end; ++row) {
-        const int64_t token = row % x->ne[2];
-        const int64_t head  = (row / x->ne[2]) % x->ne[1];
-        const int64_t batch = row / (x->ne[2]*x->ne[1]);
         const char * x_row = (const char *) x->data + head*x->nb[1] + token*x->nb[2] + batch*x->nb[3];
         const char * pe_row = (const char *) pe->data + token*pe->nb[3];
         float * out = (float *) dst->data + row*x->ne[0];
-        for (int64_t j = 0; j < half_dim; ++j) {
-            const int64_t i0 = interleaved ? 2*j : j;
-            const int64_t i1 = interleaved ? 2*j + 1 : j + half_dim;
-            const float a = *(const float *) (x_row + i0*x->nb[0]);
-            const float b = *(const float *) (x_row + i1*x->nb[0]);
-            const char * matrix = pe_row + j*pe->nb[2];
-            const float c = *(const float *) matrix;
-            const float s = *(const float *) (matrix + pe->nb[1]);
-            if (interleaved) {
-                const float neg_s = *(const float *) (matrix + pe->nb[0]);
-                const float c1 = *(const float *) (matrix + pe->nb[0] + pe->nb[1]);
-                out[i0] = a*c + b*neg_s;
-                out[i1] = a*s + b*c1;
-            } else {
-                out[i0] = a*c - b*s;
-                out[i1] = a*s + b*c;
+
+        if (fast_interleaved) {
+            const float * xr = (const float *) x_row;
+            const float * pr = (const float *) pe_row;
+            int64_t j = 0;
+#if defined(__ARM_NEON)
+            for (; j + 3 < half_dim; j += 4) {
+                float32x4x2_t ab = vld2q_f32(xr + 2 * j);
+                float32x4x4_t mm = vld4q_f32(pr + 4 * j);
+                float32x4x2_t res;
+                res.val[0] = vfmaq_f32(vmulq_f32(ab.val[0], mm.val[0]), ab.val[1], mm.val[1]);
+                res.val[1] = vfmaq_f32(vmulq_f32(ab.val[0], mm.val[2]), ab.val[1], mm.val[3]);
+                vst2q_f32(out + 2 * j, res);
+            }
+#endif
+            for (; j < half_dim; ++j) {
+                const float a = xr[2*j];
+                const float b = xr[2*j + 1];
+                const float * m = pr + 4*j;
+                out[2*j]     = a*m[0] + b*m[1];
+                out[2*j + 1] = a*m[2] + b*m[3];
+            }
+            for (int64_t col = 2*half_dim; col < x->ne[0]; ++col) {
+                out[col] = xr[col];
+            }
+        } else {
+            for (int64_t j = 0; j < half_dim; ++j) {
+                const int64_t i0 = interleaved ? 2*j : j;
+                const int64_t i1 = interleaved ? 2*j + 1 : j + half_dim;
+                const float a = *(const float *) (x_row + i0*x->nb[0]);
+                const float b = *(const float *) (x_row + i1*x->nb[0]);
+                const char * matrix = pe_row + j*pe->nb[2];
+                const float c = *(const float *) matrix;
+                const float s = *(const float *) (matrix + pe->nb[1]);
+                if (interleaved) {
+                    const float neg_s = *(const float *) (matrix + pe->nb[0]);
+                    const float c1 = *(const float *) (matrix + pe->nb[0] + pe->nb[1]);
+                    out[i0] = a*c + b*neg_s;
+                    out[i1] = a*s + b*c1;
+                } else {
+                    out[i0] = a*c - b*s;
+                    out[i1] = a*s + b*c;
+                }
+            }
+            for (int64_t col = 2*half_dim; col < x->ne[0]; ++col) {
+                out[col] = *(const float *) (x_row + col*x->nb[0]);
             }
         }
-        for (int64_t col = 2*half_dim; col < x->ne[0]; ++col) {
-            out[col] = *(const float *) (x_row + col*x->nb[0]);
+
+        if (++token == ne2) {
+            token = 0;
+            if (++head == ne1) {
+                head = 0;
+                ++batch;
+            }
         }
+    }
+}
+
+void ggml_compute_forward_rms_norm_mul_rope_fused(
+        const ggml_compute_params * params,
+        ggml_tensor * dst_rms_norm,
+        ggml_tensor * dst_mul,
+        ggml_tensor * dst_rope) {
+    const ggml_tensor * x  = dst_rms_norm->src[0];
+    const ggml_tensor * w  = (dst_mul->src[0] == dst_rms_norm) ? dst_mul->src[1] : dst_mul->src[0];
+    const ggml_tensor * pe = dst_rope->src[1];
+    float eps = 0.0f;
+    memcpy(&eps, dst_rms_norm->op_params, sizeof(float));
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int64_t D = x->ne[0];
+    const int64_t H = x->ne[1];
+    const int64_t L = x->ne[2];
+    const int64_t B = x->ne[3];
+    const int64_t half_dim = D / 2;
+    const float * w_ptr = (const float *) w->data;
+
+    const int64_t total_tok = L * B;
+    if (total_tok >= nth) {
+        const int64_t t0 = (total_tok * ith) / nth;
+        const int64_t t1 = (total_tok * (ith + 1)) / nth;
+        int64_t b = t0 / L;
+        int64_t l = t0 - b * L;
+        for (int64_t t = t0; t < t1; ++t) {
+            const float * pr = (const float *) ((const char *) pe->data + l * pe->nb[3]);
+            const char * x_base = (const char *) x->data + l * x->nb[2] + b * x->nb[3];
+            for (int64_t hd = 0; hd < H; ++hd) {
+                const float * xr = (const float *) (x_base + hd * x->nb[1]);
+                float * yr = (float *) ((char *) dst_rope->data + l * dst_rope->nb[1] + (b * H + hd) * dst_rope->nb[2]);
+                ggml_float sum = 0.0;
+                int64_t i = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+                {
+                    float64x2_t d0 = vdupq_n_f64(0.0);
+                    float64x2_t d1 = vdupq_n_f64(0.0);
+                    for (; i + 7 < D; i += 8) {
+                        float32x4_t v0 = vld1q_f32(xr + i);
+                        float32x4_t v1 = vld1q_f32(xr + i + 4);
+                        float64x2_t q0 = vcvt_f64_f32(vget_low_f32(v0));
+                        float64x2_t q1 = vcvt_high_f64_f32(v0);
+                        float64x2_t q2 = vcvt_f64_f32(vget_low_f32(v1));
+                        float64x2_t q3 = vcvt_high_f64_f32(v1);
+                        d0 = vfmaq_f64(d0, q0, q0);
+                        d1 = vfmaq_f64(d1, q1, q1);
+                        d0 = vfmaq_f64(d0, q2, q2);
+                        d1 = vfmaq_f64(d1, q3, q3);
+                    }
+                    sum = vaddvq_f64(vaddq_f64(d0, d1));
+                }
+#endif
+                for (; i < D; ++i) sum += (ggml_float)xr[i] * (ggml_float)xr[i];
+                const float sc = 1.0f / sqrtf((float)(sum / D) + eps);
+#if defined(__ARM_NEON)
+                const float32x4_t vsc = vdupq_n_f32(sc);
+                int64_t j = 0;
+                for (; j + 3 < half_dim; j += 4) {
+                    float32x4x2_t ab = vld2q_f32(xr + 2 * j);
+                    float32x4x2_t ww = vld2q_f32(w_ptr + 2 * j);
+                    float32x4x4_t mm = vld4q_f32(pr + 4 * j);
+                    float32x4_t a = vmulq_f32(vmulq_f32(ab.val[0], vsc), ww.val[0]);
+                    float32x4_t b = vmulq_f32(vmulq_f32(ab.val[1], vsc), ww.val[1]);
+                    float32x4x2_t res;
+                    res.val[0] = vfmaq_f32(vmulq_f32(a, mm.val[0]), b, mm.val[1]);
+                    res.val[1] = vfmaq_f32(vmulq_f32(a, mm.val[2]), b, mm.val[3]);
+                    vst2q_f32(yr + 2 * j, res);
+                }
+                for (; j < half_dim; ++j) {
+                    const float a = xr[2*j] * sc * w_ptr[2*j];
+                    const float b = xr[2*j + 1] * sc * w_ptr[2*j + 1];
+                    const float * m = pr + 4 * j;
+                    yr[2*j]     = a * m[0] + b * m[1];
+                    yr[2*j + 1] = a * m[2] + b * m[3];
+                }
+#else
+                for (int64_t j = 0; j < half_dim; ++j) {
+                    const float a = xr[2*j] * sc * w_ptr[2*j];
+                    const float b = xr[2*j + 1] * sc * w_ptr[2*j + 1];
+                    const float * m = pr + 4 * j;
+                    yr[2*j]     = a * m[0] + b * m[1];
+                    yr[2*j + 1] = a * m[2] + b * m[3];
+                }
+#endif
+            }
+            if (++l == L) { l = 0; ++b; }
+        }
+    } else {
+        const int64_t rows = H * L * B;
+        const int64_t r0 = (rows * ith) / nth;
+        const int64_t r1 = (rows * (ith + 1)) / nth;
+        if (r0 >= r1) return;
+        int64_t b  = r0 / (L * H);
+        int64_t rem = r0 - b * (L * H);
+        int64_t hd = rem / L;
+        int64_t l  = rem - hd * L;
+        for (int64_t r = r0; r < r1; ++r) {
+            const float * xr = (const float *) ((const char *) x->data + hd * x->nb[1] + l * x->nb[2] + b * x->nb[3]);
+            const float * pr = (const float *) ((const char *) pe->data + l * pe->nb[3]);
+            float * yr = (float *) ((char *) dst_rope->data + l * dst_rope->nb[1] + (b * H + hd) * dst_rope->nb[2]);
+            ggml_float sum = 0.0;
+            for (int64_t i = 0; i < D; ++i) sum += (ggml_float)(xr[i] * xr[i]);
+            const float sc = 1.0f / sqrtf((float)(sum / D) + eps);
+            for (int64_t j = 0; j < half_dim; ++j) {
+                const float a = xr[2*j] * sc * w_ptr[2*j];
+                const float b2 = xr[2*j + 1] * sc * w_ptr[2*j + 1];
+                const float * m = pr + 4 * j;
+                yr[2*j]     = a * m[0] + b2 * m[1];
+                yr[2*j + 1] = a * m[2] + b2 * m[3];
+            }
+            if (++l == L) { l = 0; if (++hd == H) { hd = 0; ++b; } }
+        }
+    }
+}
+
+void ggml_compute_forward_mul_add_fused(
+        const ggml_compute_params * params,
+        const ggml_tensor * m0,
+        const ggml_tensor * m1,
+        const ggml_tensor * c,
+        const ggml_tensor * d,
+        ggml_tensor * dst) {
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int64_t ne0 = dst->ne[0], ne1 = dst->ne[1], ne2 = dst->ne[2], ne3 = dst->ne[3];
+    const int64_t n_rows = ne1 * ne2 * ne3;
+    const int64_t r0 = (n_rows * ith) / nth;
+    const int64_t r1 = (n_rows * (ith + 1)) / nth;
+    if (r0 >= r1) return;
+
+    int64_t i3 = r0 / (ne1 * ne2);
+    int64_t rem = r0 - i3 * ne1 * ne2;
+    int64_t i2 = rem / ne1;
+    int64_t i1 = rem - i2 * ne1;
+
+    auto row_ptr = [&](const ggml_tensor * t, int64_t a1, int64_t a2, int64_t a3) -> const float * {
+        const int64_t j1 = (t->ne[1] == ne1) ? a1 : (t->ne[1] == 1 ? 0 : a1 % t->ne[1]);
+        const int64_t j2 = (t->ne[2] == ne2) ? a2 : (t->ne[2] == 1 ? 0 : a2 % t->ne[2]);
+        const int64_t j3 = (t->ne[3] == ne3) ? a3 : (t->ne[3] == 1 ? 0 : a3 % t->ne[3]);
+        return (const float *) ((const char *) t->data + j1*t->nb[1] + j2*t->nb[2] + j3*t->nb[3]);
+    };
+
+    for (int64_t r = r0; r < r1; ++r) {
+        const float * p0 = row_ptr(m0, i1, i2, i3);
+        const float * p1 = row_ptr(m1, i1, i2, i3);
+        const float * pc = row_ptr(c,  i1, i2, i3);
+        float * py = (float *) ((char *) dst->data + i1*dst->nb[1] + i2*dst->nb[2] + i3*dst->nb[3]);
+        if (d != nullptr) {
+            const float * pd = row_ptr(d, i1, i2, i3);
+            int64_t k = 0;
+#if defined(__ARM_NEON)
+            for (; k + 7 < ne0; k += 8) {
+                float32x4_t res0 = vaddq_f32(vfmaq_f32(vld1q_f32(pc + k),     vld1q_f32(p0 + k),     vld1q_f32(p1 + k)),     vld1q_f32(pd + k));
+                float32x4_t res1 = vaddq_f32(vfmaq_f32(vld1q_f32(pc + k + 4), vld1q_f32(p0 + k + 4), vld1q_f32(p1 + k + 4)), vld1q_f32(pd + k + 4));
+                vst1q_f32(py + k,     res0);
+                vst1q_f32(py + k + 4, res1);
+            }
+            for (; k + 3 < ne0; k += 4) {
+                vst1q_f32(py + k, vaddq_f32(vfmaq_f32(vld1q_f32(pc + k), vld1q_f32(p0 + k), vld1q_f32(p1 + k)), vld1q_f32(pd + k)));
+            }
+#endif
+            for (; k < ne0; ++k) py[k] = p0[k] * p1[k] + pc[k] + pd[k];
+        } else {
+            int64_t k = 0;
+#if defined(__ARM_NEON)
+            for (; k + 7 < ne0; k += 8) {
+                float32x4_t res0 = vfmaq_f32(vld1q_f32(pc + k),     vld1q_f32(p0 + k),     vld1q_f32(p1 + k));
+                float32x4_t res1 = vfmaq_f32(vld1q_f32(pc + k + 4), vld1q_f32(p0 + k + 4), vld1q_f32(p1 + k + 4));
+                vst1q_f32(py + k,     res0);
+                vst1q_f32(py + k + 4, res1);
+            }
+            for (; k + 3 < ne0; k += 4) {
+                vst1q_f32(py + k, vfmaq_f32(vld1q_f32(pc + k), vld1q_f32(p0 + k), vld1q_f32(p1 + k)));
+            }
+#endif
+            for (; k < ne0; ++k) py[k] = p0[k] * p1[k] + pc[k];
+        }
+        if (++i1 == ne1) { i1 = 0; if (++i2 == ne2) { i2 = 0; ++i3; } }
     }
 }
 
@@ -6991,32 +7375,131 @@ static void ggml_compute_forward_im2col_f16(
     {
         ggml_fp16_t * const wdata = (ggml_fp16_t *) dst->data;
 
-        for (int64_t in = 0; in < N; in++) {
-            for (int64_t ioh = 0; ioh < OH; ioh++) { // 1
-                for (int64_t iow = 0; iow < OW; iow++) {
-                    for (int64_t iic = ith; iic < IC; iic += nth) {
+        int64_t oh0 = 0, oh1 = OH;
+        int64_t ic0 = ith, ic1 = IC, ic_step = nth;
+        if (IC >= (int64_t)nth * 4) {
+            const int64_t chunk = ((IC + nth - 1) / nth + 3) & ~3LL;
+            ic0 = MIN((int64_t)ith * chunk, IC);
+            ic1 = MIN(ic0 + chunk, IC);
+            ic_step = 1;
+        } else if (OH >= nth) {
+            const int64_t oh_chunk = (OH + nth - 1) / nth;
+            oh0 = MIN((int64_t)ith * oh_chunk, OH);
+            oh1 = MIN(oh0 + oh_chunk, OH);
+            ic0 = 0;
+            ic1 = IC;
+            ic_step = 1;
+        }
 
-                        // micro kernel
-                        ggml_fp16_t * dst_data = wdata + (in*OH*OW + ioh*OW + iow)*(IC*KH*KW); // [IC, KH, KW]
-                        const float * const src_data_f32 = src1->type == GGML_TYPE_F32
-                            ? (const float *)((const char *) src1->data + in*ofs0 + iic*ofs1)
-                            : nullptr; // [IH, IW]
-                        const ggml_fp16_t * const src_data_f16 = src1->type == GGML_TYPE_F16
-                            ? (const ggml_fp16_t *)((const char *) src1->data + in*ofs0 + iic*ofs1)
-                            : nullptr; // [IH, IW]
+        const bool is_f32 = (src1->type == GGML_TYPE_F32);
+        const bool is_3x3_s1_d1 = (is_2D && is_f32 && KH == 3 && KW == 3 && s0 == 1 && s1 == 1 && d0 == 1 && d1 == 1 && ic_step == 1);
 
-                        for (int64_t ikh = 0; ikh < KH; ikh++) {  // 1
-                            for (int64_t ikw = 0; ikw < KW; ikw++) {
-                                const int64_t iiw = iow*s0 + ikw*d0 - p0;
-                                const int64_t iih = ioh*s1 + ikh*d1 - p1;
+        if (ic0 < ic1 && oh0 < oh1) {
+            for (int64_t in = 0; in < N; in++) {
+                const char * src_n = (const char *) src1->data + in*ofs0;
+                for (int64_t ioh = oh0; ioh < oh1; ioh++) {
+                    const int64_t row_base = ioh*s1 - p1;
+                    const bool row_ok = (row_base >= 0 && row_base + (KH - 1)*d1 < IH);
+                    for (int64_t iow = 0; iow < OW; iow++) {
+                        ggml_fp16_t * dst_data = wdata + (in*OH*OW + ioh*OW + iow)*(IC*KH*KW);
+                        const int64_t col_base = iow*s0 - p0;
+                        const bool full_inside = (row_ok && col_base >= 0 && col_base + (KW - 1)*d0 < IW);
 
-                                if (iih < 0 || iih >= IH || iiw < 0 || iiw >= IW) {
-                                    dst_data[iic*(KH*KW) + ikh*KW + ikw] = 0;
+#if defined(__ARM_NEON) && defined(__ARM_FP16_FORMAT_IEEE) && defined(__aarch64__) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+                        if (full_inside && is_3x3_s1_d1 && col_base + 3 < IW) {
+                            for (int64_t iic = ic0; iic < ic1; iic++) {
+                                if (iic + 2 < ic1) {
+                                    const float * pf0 = (const float *)(src_n + (iic + 2)*ofs1) + row_base*IW + col_base;
+                                    __builtin_prefetch(pf0, 0, 0);
+                                    __builtin_prefetch(pf0 + IW, 0, 0);
+                                    __builtin_prefetch(pf0 + 2*IW, 0, 0);
+                                }
+                                const float * r0 = (const float *)(src_n + iic*ofs1) + row_base*IW + col_base;
+                                const float * r1 = r0 + IW;
+                                const float * r2 = r1 + IW;
+                                const uint16x4_t u0 = vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(r0)));
+                                const uint16x4_t u1 = vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(r1)));
+                                const uint16x4_t u2 = vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(r2)));
+                                const uint64_t x0 = vget_lane_u64(vreinterpret_u64_u16(u0), 0);
+                                const uint64_t x1 = vget_lane_u64(vreinterpret_u64_u16(u1), 0);
+                                const uint64_t x2 = vget_lane_u64(vreinterpret_u64_u16(u2), 0);
+                                const uint64_t q0 = (x0 & 0xFFFFFFFFFFFFULL) | (x1 << 48);
+                                const uint64_t q1 = ((x1 >> 16) & 0xFFFFFFFFULL) | (x2 << 32);
+                                ggml_fp16_t * dp = dst_data + iic*9;
+                                memcpy(dp + 0, &q0, 8);
+                                memcpy(dp + 4, &q1, 8);
+                                dp[8] = (ggml_fp16_t) (x2 >> 32);
+                            }
+                            continue;
+                        }
+#elif defined(__ARM_NEON) && defined(__ARM_FP16_FORMAT_IEEE) && defined(__aarch64__)
+                        if (full_inside && is_3x3_s1_d1 && col_base + 3 < IW) {
+                            for (int64_t iic = ic0; iic < ic1; iic++) {
+                                const float * r0 = (const float *)(src_n + iic*ofs1) + row_base*IW + col_base;
+                                const float * r1 = r0 + IW;
+                                const float * r2 = r1 + IW;
+                                const uint16x4_t u0 = vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(r0)));
+                                const uint16x4_t u1 = vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(r1)));
+                                const uint16x4_t u2 = vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(r2)));
+                                ggml_fp16_t * dp = dst_data + iic*9;
+                                const uint32_t w0 = vget_lane_u32(vreinterpret_u32_u16(u0), 0);
+                                const uint32_t w1 = vget_lane_u32(vreinterpret_u32_u16(u1), 0);
+                                const uint32_t w2 = vget_lane_u32(vreinterpret_u32_u16(u2), 0);
+                                memcpy(dp + 0, &w0, 4);
+                                dp[2] = (ggml_fp16_t) vget_lane_u16(u0, 2);
+                                memcpy(dp + 3, &w1, 4);
+                                dp[5] = (ggml_fp16_t) vget_lane_u16(u1, 2);
+                                memcpy(dp + 6, &w2, 4);
+                                dp[8] = (ggml_fp16_t) vget_lane_u16(u2, 2);
+                            }
+                            continue;
+                        }
+#endif
+                        if (full_inside) {
+                            for (int64_t iic = ic0; iic < ic1; iic += ic_step) {
+                                ggml_fp16_t * dp = dst_data + iic*(KH*KW);
+                                if (is_f32) {
+                                    const float * sc = (const float *)(src_n + iic*ofs1);
+                                    for (int64_t ikh = 0; ikh < KH; ikh++) {
+                                        const float * sr = sc + (row_base + ikh*d1)*IW + col_base;
+                                        for (int64_t ikw = 0; ikw < KW; ikw++) {
+                                            dp[ikh*KW + ikw] = GGML_CPU_FP32_TO_FP16(sr[ikw*d0]);
+                                        }
+                                    }
                                 } else {
-                                    if (src_data_f32 != nullptr) {
-                                        dst_data[iic*(KH*KW) + ikh*KW + ikw] = GGML_CPU_FP32_TO_FP16(src_data_f32[iih*IW + iiw]);
+                                    const ggml_fp16_t * sc = (const ggml_fp16_t *)(src_n + iic*ofs1);
+                                    for (int64_t ikh = 0; ikh < KH; ikh++) {
+                                        const ggml_fp16_t * sr = sc + (row_base + ikh*d1)*IW + col_base;
+                                        for (int64_t ikw = 0; ikw < KW; ikw++) {
+                                            dp[ikh*KW + ikw] = sr[ikw*d0];
+                                        }
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+
+                        for (int64_t iic = ic0; iic < ic1; iic += ic_step) {
+                            const float * const src_data_f32 = is_f32
+                                ? (const float *)(src_n + iic*ofs1)
+                                : nullptr; // [IH, IW]
+                            const ggml_fp16_t * const src_data_f16 = !is_f32
+                                ? (const ggml_fp16_t *)(src_n + iic*ofs1)
+                                : nullptr; // [IH, IW]
+
+                            for (int64_t ikh = 0; ikh < KH; ikh++) {  // 1
+                                for (int64_t ikw = 0; ikw < KW; ikw++) {
+                                    const int64_t iiw = col_base + ikw*d0;
+                                    const int64_t iih = row_base + ikh*d1;
+
+                                    if (iih < 0 || iih >= IH || iiw < 0 || iiw >= IW) {
+                                        dst_data[iic*(KH*KW) + ikh*KW + ikw] = 0;
                                     } else {
-                                        dst_data[iic*(KH*KW) + ikh*KW + ikw] = src_data_f16[iih*IW + iiw];
+                                        if (src_data_f32 != nullptr) {
+                                            dst_data[iic*(KH*KW) + ikh*KW + ikw] = GGML_CPU_FP32_TO_FP16(src_data_f32[iih*IW + iiw]);
+                                        } else {
+                                            dst_data[iic*(KH*KW) + ikh*KW + ikw] = src_data_f16[iih*IW + iiw];
+                                        }
                                     }
                                 }
                             }
@@ -9411,7 +9894,38 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
 
             // Pack K tile transposed: K_f32[dk][kv] so KV_TILE is contiguous (SIMD dim)
             // Zero-pad the last tile so the GEMM always operates on KV_TILE_SZ columns
-            for (int tk = 0; tk < kv_tile; tk++) {
+            int tk = 0;
+#if defined(__ARM_NEON) && defined(__ARM_FP16_FORMAT_IEEE) && defined(__aarch64__)
+            if ((kv_type == GGML_TYPE_F16 || kv_type == GGML_TYPE_F32) && (DK % 4) == 0) {
+                const bool k_is_f16 = (kv_type == GGML_TYPE_F16);
+                auto load_k4 = [&](const char * ptr, int64_t dk) -> float32x4_t {
+                    return k_is_f16
+                        ? vcvt_f32_f16(vld1_f16((const __fp16 *)ptr + dk))
+                        : vld1q_f32((const float *)ptr + dk);
+                };
+                for (; tk + 3 < kv_tile; tk += 4) {
+                    const char * k0 = (const char *)k->data + (ic + tk + 0)*nbk1 + ik2*nbk2 + ik3*nbk3;
+                    const char * k1 = (const char *)k->data + (ic + tk + 1)*nbk1 + ik2*nbk2 + ik3*nbk3;
+                    const char * k2 = (const char *)k->data + (ic + tk + 2)*nbk1 + ik2*nbk2 + ik3*nbk3;
+                    const char * k3 = (const char *)k->data + (ic + tk + 3)*nbk1 + ik2*nbk2 + ik3*nbk3;
+                    for (int64_t dk = 0; dk < DK; dk += 4) {
+                        const float32x4_t r0 = load_k4(k0, dk);
+                        const float32x4_t r1 = load_k4(k1, dk);
+                        const float32x4_t r2 = load_k4(k2, dk);
+                        const float32x4_t r3 = load_k4(k3, dk);
+                        const float32x4_t t01_lo = vtrn1q_f32(r0, r1);
+                        const float32x4_t t01_hi = vtrn2q_f32(r0, r1);
+                        const float32x4_t t23_lo = vtrn1q_f32(r2, r3);
+                        const float32x4_t t23_hi = vtrn2q_f32(r2, r3);
+                        vst1q_f32(K_f32 + (dk + 0) * KV_TILE_SZ + tk, vreinterpretq_f32_f64(vtrn1q_f64(vreinterpretq_f64_f32(t01_lo), vreinterpretq_f64_f32(t23_lo))));
+                        vst1q_f32(K_f32 + (dk + 1) * KV_TILE_SZ + tk, vreinterpretq_f32_f64(vtrn1q_f64(vreinterpretq_f64_f32(t01_hi), vreinterpretq_f64_f32(t23_hi))));
+                        vst1q_f32(K_f32 + (dk + 2) * KV_TILE_SZ + tk, vreinterpretq_f32_f64(vtrn2q_f64(vreinterpretq_f64_f32(t01_lo), vreinterpretq_f64_f32(t23_lo))));
+                        vst1q_f32(K_f32 + (dk + 3) * KV_TILE_SZ + tk, vreinterpretq_f32_f64(vtrn2q_f64(vreinterpretq_f64_f32(t01_hi), vreinterpretq_f64_f32(t23_hi))));
+                    }
+                }
+            }
+#endif
+            for (; tk < kv_tile; tk++) {
                 const char * k_data = (const char *)k->data + (ic + tk)*nbk1 + ik2*nbk2 + ik3*nbk3;
                 if (kv_type == GGML_TYPE_F16) {
                     const ggml_fp16_t * k_f16 = (const ggml_fp16_t *)k_data;

@@ -154,6 +154,14 @@ extern float ggml_table_f32_ue4m3[1 << 8];
 // so we define GGML_CPU_FP16_TO_FP32 and GGML_CPU_FP32_TO_FP16 elsewhere for NEON.
 // This is also true for POWER9.
 #if !defined(GGML_CPU_FP16_TO_FP32)
+#if defined(__ARM_NEON) && defined(__ARM_FP16_FORMAT_IEEE) && defined(__aarch64__)
+inline static float ggml_neon_fp16_to_fp32(ggml_fp16_t f) {
+    __fp16 tmp;
+    memcpy(&tmp, &f, sizeof(ggml_fp16_t));
+    return (float)tmp;
+}
+#define GGML_CPU_FP16_TO_FP32(x) ggml_neon_fp16_to_fp32(x)
+#else
 inline static float ggml_lookup_fp16_to_fp32(ggml_fp16_t f) {
     uint16_t s;
     memcpy(&s, &f, sizeof(uint16_t));
@@ -162,9 +170,20 @@ inline static float ggml_lookup_fp16_to_fp32(ggml_fp16_t f) {
 
 #define GGML_CPU_FP16_TO_FP32(x) ggml_lookup_fp16_to_fp32(x)
 #endif
+#endif
 
 #if !defined(GGML_CPU_FP32_TO_FP16)
+#if defined(__ARM_NEON) && defined(__ARM_FP16_FORMAT_IEEE) && defined(__aarch64__)
+inline static ggml_fp16_t ggml_neon_fp32_to_fp16(float f) {
+    __fp16 tmp = (__fp16)f;
+    ggml_fp16_t res;
+    memcpy(&res, &tmp, sizeof(ggml_fp16_t));
+    return res;
+}
+#define GGML_CPU_FP32_TO_FP16(x) ggml_neon_fp32_to_fp16(x)
+#else
 #define GGML_CPU_FP32_TO_FP16(x) GGML_COMPUTE_FP32_TO_FP16(x)
+#endif
 #endif
 
 

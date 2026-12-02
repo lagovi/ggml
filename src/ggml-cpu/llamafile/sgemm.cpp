@@ -572,6 +572,17 @@ class tinyBLAS {
 #endif
         // compute RM for only need tile with size RM&RM-1
 #if VECTOR_REGISTERS == 32
+#if defined(__ARM_NEON) && defined(__aarch64__) && !defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) && !defined(_MSC_VER)
+        if constexpr (std::is_same_v<TA, ggml_fp16_t> && std::is_same_v<TB, ggml_fp16_t> &&
+                      std::is_same_v<D, float32x4_t> && std::is_same_v<V, float32x4_t> &&
+                      std::is_same_v<TC, float>) {
+            const int64_t SIZE_N = BLOCK_SIZE<4>(n);
+            if (m % 16 == 0 && (m/16 >= params->nth)) { mnpack<4, 4, 4, 256>(m, n, SIZE_N, 4); return true; }
+            if (m % 8 == 0)  { mnpack<4, 4, 2, 256>(m, n, SIZE_N, 4); return true; }
+            if (m % 4 == 0)  { mnpack<4, 4, 1, 256>(m, n, SIZE_N, 4); return true; }
+            return false;
+        }
+#endif
         if (m % 16 == 0 && (m/16 >= params->nth)) {
             const int64_t SIZE_N = BLOCK_SIZE<6>(n);
             mnpack<4, 6, 4>(m, n, SIZE_N, 12);
@@ -608,23 +619,55 @@ class tinyBLAS {
     }
 
   private:
-    template <int RM, int RN, int BM>
+    template <int RM, int RN, int BM, int KC = 0>
     inline void mnpack(int64_t m, int64_t n, int64_t SIZE_N, int64_t BN) {
         if (SIZE_N == RN) {
-            return gemm<RM, RN, BM>(m, n, BN);
+            return gemm<RM, RN, BM, KC>(m, n, BN);
         }
         if constexpr (RN > 1) {
-            return mnpack<RM, RN-1, BM>(m, n, SIZE_N, BN);
+            return mnpack<RM, RN-1, BM, KC>(m, n, SIZE_N, BN);
         } else {
             GGML_LOG_ERROR("mnpack<%d, %d> block size not supported\n", RM, (int)SIZE_N);
             GGML_ASSERT(false); // we have miss something.
         }
     }
 
-    template <int RM, int RN>
-    inline void gemm_bloc(int64_t ii, int64_t jj) {
+    template <int RM, int RN, bool INIT_C = true>
+    inline void gemm_bloc(int64_t ii, int64_t jj, int64_t l0 = 0, int64_t l1 = -1) {
+        if (l1 < 0) {
+            l1 = k;
+        }
         D Cv[RN][RM] = {};
-        for (int64_t l = 0; l + KN <= k; l += KN) {
+        int64_t l = l0;
+#if defined(__ARM_NEON) && defined(__aarch64__) && !defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) && !defined(_MSC_VER)
+        if constexpr (std::is_same_v<TA, ggml_fp16_t> && std::is_same_v<TB, ggml_fp16_t> &&
+                      std::is_same_v<D, float32x4_t> && std::is_same_v<V, float32x4_t> &&
+                      std::is_same_v<TC, float> && RM == 4 && RN <= 4) {
+            for (; l + 8 <= l1; l += 8) {
+                if (l + 40 <= l1) {
+                    for (int64_t i = 0; i < 4; ++i) {
+                        __builtin_prefetch(A + lda * (ii + i) + l + 32, 0, 3);
+                    }
+                }
+                float32x4_t Alo[4], Ahi[4];
+                for (int64_t i = 0; i < 4; ++i) {
+                    const float16x8_t a8 = vld1q_f16((const float16_t *)(A + lda * (ii + i) + l));
+                    Alo[i] = vcvt_f32_f16(vget_low_f16(a8));
+                    Ahi[i] = vcvt_high_f32_f16(a8);
+                }
+                for (int64_t j = 0; j < RN; ++j) {
+                    const float16x8_t b8 = vld1q_f16((const float16_t *)(B + ldb * (jj + j) + l));
+                    const float32x4_t blo = vcvt_f32_f16(vget_low_f16(b8));
+                    const float32x4_t bhi = vcvt_high_f32_f16(b8);
+                    for (int64_t i = 0; i < 4; ++i) {
+                        Cv[j][i] = vfmaq_f32(Cv[j][i], Alo[i], blo);
+                        Cv[j][i] = vfmaq_f32(Cv[j][i], Ahi[i], bhi);
+                    }
+                }
+            }
+        }
+#endif
+        for (; l + KN <= l1; l += KN) {
             // help compiler for op order.
             if constexpr (RM <= RN) {
                 V Av[RM];
@@ -651,14 +694,14 @@ class tinyBLAS {
             }
         }
 #if defined(__AVX__) || defined(__AVX2__) || defined(__AVX512F__)
-        const int64_t rem = k % KN;
+        const int64_t rem = l1 - l;
         if (rem != 0) {
             V Av[RM];
             for (int64_t i = 0; i < RM; ++i) {
-                Av[i] = load_partial<V>(A + lda * (ii + i) + k - rem, rem);
+                Av[i] = load_partial<V>(A + lda * (ii + i) + l, rem);
             }
             for (int64_t j = 0; j < RN; ++j) {
-                V Bv = load_partial<V>(B + ldb * (jj + j) + k - rem, rem);
+                V Bv = load_partial<V>(B + ldb * (jj + j) + l, rem);
                 for (int64_t i = 0; i < RM; ++i) {
                     Cv[j][i] = madd(Av[i], Bv, Cv[j][i]);
                 }
@@ -667,10 +710,13 @@ class tinyBLAS {
 #endif
         for (int64_t j = 0; j < RN; ++j)
             for (int64_t i = 0; i < RM; ++i)
-                C[ldc * (jj + j) + (ii + i)] = hsum(Cv[j][i]);
+                if constexpr (INIT_C)
+                    C[ldc * (jj + j) + (ii + i)] = hsum(Cv[j][i]);
+                else
+                    C[ldc * (jj + j) + (ii + i)] += hsum(Cv[j][i]);
     }
 
-    template <int RM, int RN, int BM>
+    template <int RM, int RN, int BM, int KC = 0>
     NOINLINE void gemm(int64_t m, int64_t n, int64_t BN) {
         GGML_ASSERT(m % (RM * BM) == 0);
         const int64_t ytiles = m / (RM * BM);
@@ -702,17 +748,38 @@ class tinyBLAS {
             const int64_t jj2 = BLOC_POS(jrN, jj_RN, RN);
             const int64_t jj1 = jj2 < jj_RN * RN ? jj2 : jj_RN * RN;
 
-            for (int64_t bi = 0; bi < BM * RM; bi += RM) {
-                int64_t jj = jj0;
-                for (; jj < jj1; jj += RN) {
-                    gemm_bloc<RM, RN>(ii + bi, jj);
-                }
-                if constexpr (RN > 1) {
-                    for (; jj < jj2; jj += RN - 1) {
-                        gemm_bloc<RM, RN-1>(ii + bi, jj);
+            if constexpr (KC > 0) {
+                for (int64_t l0 = 0; l0 < k; l0 += KC) {
+                    const int64_t l1 = l0 + KC < k ? l0 + KC : k;
+                    for (int64_t bi = 0; bi < BM * RM; bi += RM) {
+                        int64_t jj = jj0;
+                        if (l0 == 0) {
+                            for (; jj < jj1; jj += RN) { gemm_bloc<RM, RN, true>(ii + bi, jj, l0, l1); }
+                            if constexpr (RN > 1) {
+                                for (; jj < jj2; jj += RN - 1) { gemm_bloc<RM, RN-1, true>(ii + bi, jj, l0, l1); }
+                            }
+                        } else {
+                            for (; jj < jj1; jj += RN) { gemm_bloc<RM, RN, false>(ii + bi, jj, l0, l1); }
+                            if constexpr (RN > 1) {
+                                for (; jj < jj2; jj += RN - 1) { gemm_bloc<RM, RN-1, false>(ii + bi, jj, l0, l1); }
+                            }
+                        }
+                        GGML_ASSERT(jj == jj2);
                     }
                 }
-                GGML_ASSERT(jj == jj2);
+            } else {
+                for (int64_t bi = 0; bi < BM * RM; bi += RM) {
+                    int64_t jj = jj0;
+                    for (; jj < jj1; jj += RN) {
+                        gemm_bloc<RM, RN>(ii + bi, jj);
+                    }
+                    if constexpr (RN > 1) {
+                        for (; jj < jj2; jj += RN - 1) {
+                            gemm_bloc<RM, RN-1>(ii + bi, jj);
+                        }
+                    }
+                    GGML_ASSERT(jj == jj2);
+                }
             }
 
             job = ggml_threadpool_chunk_add(params->threadpool, 1);
@@ -4077,6 +4144,13 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
             tinyBLAS<4, float32x4_t, float32x4_t, ggml_fp16_t, float, float> tb{ params,
                 k, (const ggml_fp16_t *)A, lda,
                 (const float *)B, ldb,
+                (float *)C, ldc};
+            return tb.matmul(m, n);
+        }
+        if (Btype == GGML_TYPE_F16) {
+            tinyBLAS<4, float32x4_t, float32x4_t, ggml_fp16_t, ggml_fp16_t, float> tb{ params,
+                k, (const ggml_fp16_t *)A, lda,
+                (const ggml_fp16_t *)B, ldb,
                 (float *)C, ldc};
             return tb.matmul(m, n);
         }

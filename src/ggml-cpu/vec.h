@@ -95,6 +95,18 @@ inline static void ggml_vec_add_f32 (const int n, float * z, const float * x, co
         __m256 vz = _mm256_add_ps(vx, vy);
         _mm256_storeu_ps(z + i, vz);
     }
+#elif defined(__ARM_NEON)
+    for (; i + 7 < n; i += 8) {
+        float32x4_t x0 = vld1q_f32(x + i);
+        float32x4_t y0 = vld1q_f32(y + i);
+        float32x4_t x1 = vld1q_f32(x + i + 4);
+        float32x4_t y1 = vld1q_f32(y + i + 4);
+        vst1q_f32(z + i,     vaddq_f32(x0, y0));
+        vst1q_f32(z + i + 4, vaddq_f32(x1, y1));
+    }
+    for (; i + 3 < n; i += 4) {
+        vst1q_f32(z + i, vaddq_f32(vld1q_f32(x + i), vld1q_f32(y + i)));
+    }
 #endif
     for (; i < n; ++i) {
         z[i] = x[i] + y[i];
@@ -107,7 +119,19 @@ inline static void ggml_vec_add_f16 (const int n, ggml_fp16_t * z, const ggml_fp
     }
 }
 inline static void ggml_vec_add1_f32(const int n, float * z, const float * x, const float   v) { for (int i = 0; i < n; ++i) z[i]  = x[i] + v;    }
-inline static void ggml_vec_acc_f32 (const int n, float * y, const float * x)                  { for (int i = 0; i < n; ++i) y[i] += x[i];        }
+inline static void ggml_vec_acc_f32 (const int n, float * y, const float * x)                  {
+    int i = 0;
+#if defined(__ARM_NEON)
+    for (; i + 7 < n; i += 8) {
+        vst1q_f32(y + i,     vaddq_f32(vld1q_f32(y + i),     vld1q_f32(x + i)));
+        vst1q_f32(y + i + 4, vaddq_f32(vld1q_f32(y + i + 4), vld1q_f32(x + i + 4)));
+    }
+    for (; i + 3 < n; i += 4) {
+        vst1q_f32(y + i, vaddq_f32(vld1q_f32(y + i), vld1q_f32(x + i)));
+    }
+#endif
+    for (; i < n; ++i) y[i] += x[i];
+}
 inline static void ggml_vec_acc1_f32(const int n, float * y, const float   v)                  { for (int i = 0; i < n; ++i) y[i] += v;           }
 inline static void ggml_vec_sub_f32 (const int n, float * z, const float * x, const float * y) { for (int i = 0; i < n; ++i) z[i]  = x[i] - y[i]; }
 inline static void ggml_vec_sub_f16 (const int n, ggml_fp16_t * z, const ggml_fp16_t * x, const ggml_fp16_t * y) {
@@ -124,7 +148,19 @@ inline static void ggml_vec_neg_f16 (const int n, ggml_fp16_t * y, const ggml_fp
     }
 }
 
-inline static void ggml_vec_mul_f32 (const int n, float * z, const float * x, const float * y) { for (int i = 0; i < n; ++i) z[i]  = x[i]*y[i];   }
+inline static void ggml_vec_mul_f32 (const int n, float * z, const float * x, const float * y) {
+    int i = 0;
+#if defined(__ARM_NEON)
+    for (; i + 7 < n; i += 8) {
+        vst1q_f32(z + i,     vmulq_f32(vld1q_f32(x + i),     vld1q_f32(y + i)));
+        vst1q_f32(z + i + 4, vmulq_f32(vld1q_f32(x + i + 4), vld1q_f32(y + i + 4)));
+    }
+    for (; i + 3 < n; i += 4) {
+        vst1q_f32(z + i, vmulq_f32(vld1q_f32(x + i), vld1q_f32(y + i)));
+    }
+#endif
+    for (; i < n; ++i) z[i]  = x[i]*y[i];
+}
 inline static void ggml_vec_mul_f16 (const int n, ggml_fp16_t * z, const ggml_fp16_t * x, const ggml_fp16_t * y) {
     for (int i = 0; i < n; ++i) {
         z[i] = GGML_CPU_FP32_TO_FP16(GGML_CPU_FP16_TO_FP32(x[i]) * GGML_CPU_FP16_TO_FP32(y[i]));

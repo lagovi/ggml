@@ -950,6 +950,14 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) dequantize_row_tq2_0,
         .from_float_ref           = (ggml_from_float_t) quantize_row_tq2_0_ref,
     },
+    [GGML_TYPE_PTQ1_0] = {
+        .type_name                = "ptq1_0",
+        .blck_size                = QK_PTQ1_0,
+        .type_size                = sizeof(block_ptq1_0),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_ptq1_0,
+        .from_float_ref           = (ggml_from_float_t) quantize_row_ptq1_0_ref,
+    },
     [36] = { // GGML_TYPE_IQ4_NL_4_4
         .type_name                = "TYPE_IQ4_NL_4_4 REMOVED, use IQ4_NL with runtime repacking",
         .blck_size                = 0,
@@ -8268,6 +8276,7 @@ size_t ggml_quantize_chunk(
 
     switch (type) {
         case GGML_TYPE_Q1_0:    result = quantize_q1_0   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+case GGML_TYPE_PTQ1_0: result = quantize_ptq1_0(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_Q2_0:    result = quantize_q2_0   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_Q4_0:    result = quantize_q4_0   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_Q4_1:    result = quantize_q4_1   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
@@ -8352,4 +8361,48 @@ bool ggml_threadpool_params_match(const struct ggml_threadpool_params * p0, cons
     if (p0->poll       != p1->poll       ) return false;
     if (p0->strict_cpu != p1->strict_cpu ) return false;
     return memcmp(p0->cpumask, p1->cpumask, GGML_MAX_N_THREADS) == 0;
+}
+
+static int   g_sd_vae_gn_mode      = 0;
+static float g_sd_vae_gn_var_blend = 1.0f;
+static int   g_sd_vae_gn_seq[64]   = {0};
+static float g_sd_vae_gn_mean[128][64];
+static float g_sd_vae_gn_var[128][64];
+
+void ggml_sd_vae_gn_set_mode(int mode, float var_blend) {
+    g_sd_vae_gn_mode = mode;
+    g_sd_vae_gn_var_blend = var_blend;
+}
+
+void ggml_sd_vae_gn_reset_seq(void) {
+    memset(g_sd_vae_gn_seq, 0, sizeof(g_sd_vae_gn_seq));
+}
+
+int ggml_sd_vae_gn_get_mode(void) {
+    return g_sd_vae_gn_mode;
+}
+
+float ggml_sd_vae_gn_get_var_blend(void) {
+    return g_sd_vae_gn_var_blend;
+}
+
+int ggml_sd_vae_gn_next_seq(int ith) {
+    if (ith < 0 || ith >= 64) {
+        return -1;
+    }
+    return g_sd_vae_gn_seq[ith]++;
+}
+
+void ggml_sd_vae_gn_store(int seq, int grp, float mean, float var) {
+    if (seq >= 0 && seq < 128 && grp >= 0 && grp < 64) {
+        g_sd_vae_gn_mean[seq][grp] = mean;
+        g_sd_vae_gn_var[seq][grp]  = var;
+    }
+}
+
+void ggml_sd_vae_gn_load(int seq, int grp, float * mean, float * var) {
+    if (seq >= 0 && seq < 128 && grp >= 0 && grp < 64) {
+        *mean = g_sd_vae_gn_mean[seq][grp];
+        *var  = g_sd_vae_gn_var[seq][grp];
+    }
 }
